@@ -1,6 +1,6 @@
 # Raspberry Pi Pico + MCP2518FD CAN FD通信テスト
 
-Raspberry Pi Pico（Earle Philhowerコア）とMCP2518FDを2組使い、CAN FD通信と簡易時刻同期を確認するPlatformIOプロジェクトです。同じファームウェアを両方のPicoへ書き込み、GP15の状態でNode A/Bを切り替えます。
+Raspberry Pi Pico（Earle Philhowerコア）とMCP2518FDを2組使い、FreeRTOS上でCAN FD通信と簡易時刻同期を確認するPlatformIOプロジェクトです。同じファームウェアを両方のPicoへ書き込み、GP15の状態でNode A/Bを切り替えます。
 
 ## クイックスタート
 
@@ -49,6 +49,8 @@ Node Aに`RX id=0x202`、Node Bに`RX id=0x201`と`SYNC offset=...`が継続し�
 |---|---|
 | MCU | Raspberry Pi Pico / RP2040 |
 | Arduinoコア | Earle Philhower Arduino-Pico |
+| OS | FreeRTOS SMP（Arduino-Pico同梱版） |
+| CANタスク | Core 0固定、10 ms周期、stack depth 1024 |
 | CANコントローラ | MCP2518FD |
 | MCP入力クロック | Pico XOSC 12 MHz ÷ 3 = 4 MHz |
 | MCPシステムクロック | 4 MHz × 内蔵PLL 10 = 40 MHz |
@@ -78,27 +80,143 @@ Node Aは1秒ごとに次のSYNCフレームを送信します。
 |---|---|
 | CAN ID | `0x100` |
 | DLC | 8バイト |
-| Payload | 送信直前の`time_us_64()`（`uint64_t`、little-endian） |
+| Payload | 送信直前の`clock_now_us()`（`uint64_t`、little-endian） |
 | 受信時刻 | MCP2518FDのINT割り込み入口で取得 |
-| 補正 | `master_tx_us + SYNC_PATH_DELAY_US - local_rx_us` |
+| 補正 | `master_tx_us + kSyncPathDelayUs - local_rx_us` |
 
-これは動作確認用の片方向同期です。往復遅延推定、クロックドリフト補正、slew補正は行いません。固定遅延は`SYNC_PATH_DELAY_US`で実機校正できます。
+これは動作確認用の片方向同期です。往復遅延推定、クロックドリフト補正、slew補正は行いません。固定遅延は`kSyncPathDelayUs`で実機校正できます。
 
 ### ビルド環境
 
 主要設定は[platformio.ini](platformio.ini)にあります。
 
 ```ini
-[env]
+[pico]
 platform = https://github.com/maxgerhardt/platform-raspberrypi.git
 board = pico
 framework = arduino
 board_build.core = earlephilhower
 lib_deps = pierremolinaro/ACAN2517FD@^2.1.16
 monitor_speed = 115200
+
+[env:nodeA]
+platform = ${pico.platform}
+board = ${pico.board}
+framework = ${pico.framework}
 ```
 
 ACAN2517FDは`DataBitRateFactor::x1`を正しく扱える2.1.16以降を使用します。`upload_port`は固定せず、picotoolの自動検出に任せています。
+
+| PlatformIO環境 | 対象 | 備考 |
+|---|---|---|
+| `nodeA` | Raspberry Pi Pico | `monitor_port = COM11` |
+| `nodeB` | Raspberry Pi Pico | `monitor_port = COM12` |
+| `native` | PC | `src/logic/CanTestNode.cpp`のUnityテスト |
+
+`nodeA`と`nodeB`のビルド内容は同じです。実行時のノード役割は環境名ではなく、GP15のストラップ状態で決まります。
+
+## ソフトウェア構成
+
+### ディレクトリと責務
+
+```text
+src/main.cpp                     NodeState構築、FreeRTOSタスク生成、各層の接続
+src/canlink/CanBus.h             HW非依存のCanFrame型とCAN関数宣言
+src/canlink/CanBus_mcp2518.cpp  MCP2518FD、SPI、ISR、CanFrame変換
+src/clock/Clock.h                64ビット単調増加時刻の関数宣言
+src/clock/Clock_rp2040.cpp      time_us_64()を使う実機時計
+src/logic/                       NodeState、周期送信、受信処理、簡易時刻同期
+src/hw/                          GP15設定とシリアル出力
+test/test_node_logic/            HWを使わないNodeStateのnativeテスト
+```
+
+`main.cpp`は配線層です。`taskNode()`はCore 0で10 msごとに`processNodeCycle()`を呼び、同関数がCAN受信キューの排出、状態更新、期限を迎えたフレームの送信を1回ずつ実行します。
+
+### レイヤー分離
+
+```mermaid
+flowchart TB
+    subgraph APP["配線・実行層"]
+        MAIN["main.cpp<br/>setup / taskNode / processNodeCycle"]
+    end
+
+    subgraph LOGIC["純ロジック層（nativeテスト対象）"]
+        NODE["CanTestNode<br/>NodeState / RX処理 / 周期TX / 時刻補正"]
+    end
+
+    subgraph PORTS["HW非依存の境界"]
+        CAN_API["CanBus.h<br/>CanFrame / init / receive / send"]
+        CLOCK_API["Clock.h<br/>clock_now_us"]
+    end
+
+    subgraph ADAPTERS["実機アダプター層"]
+        CAN_MCP["CanBus_mcp2518.cpp<br/>MCP2518FD / SPI / ISR"]
+        CLOCK_RP["Clock_rp2040.cpp<br/>time_us_64"]
+        BOARD["BoardHw.cpp<br/>GP15 / Serial"]
+    end
+
+    MAIN --> NODE
+    MAIN --> CAN_API
+    MAIN --> CLOCK_API
+    MAIN --> BOARD
+    NODE --> CAN_API
+    CAN_MCP -. 実装 .-> CAN_API
+    CAN_MCP --> CLOCK_API
+    CLOCK_RP -. 実装 .-> CLOCK_API
+    BOARD --> NODE
+    BOARD --> CLOCK_API
+```
+
+`logic`はArduino、FreeRTOS、SPI、MCP2518FDへ依存しません。現在のnative環境は`CanTestNode.cpp`だけをビルドし、仮想時刻を関数引数として渡します。fake busとfake clockはまだ実装していません。
+
+### モジュール依存関係
+
+矢印は「呼び出し元または利用側 → 依存先」を表します。
+
+```mermaid
+flowchart LR
+    MAIN["main.cpp"] --> FREERTOS["FreeRTOS"]
+    MAIN --> ARDUINO["Arduino-Pico"]
+    MAIN --> NODE["CanTestNode"]
+    MAIN --> CAN_API["CanBus.h"]
+    MAIN --> CLOCK_API["Clock.h"]
+    MAIN --> BOARD["BoardHw"]
+
+    NODE --> CAN_API
+    BOARD --> NODE
+    BOARD --> CLOCK_API
+    BOARD --> ARDUINO
+
+    CAN_MCP["CanBus_mcp2518"] --> CAN_API
+    CAN_MCP --> CLOCK_API
+    CAN_MCP --> ACAN["ACAN2517FD 2.1.16"]
+    CAN_MCP --> ARDUINO
+    CAN_MCP --> SPI["Arduino SPI"]
+    CAN_MCP --> PICO_SDK["Pico SDK clocks / sync"]
+
+    CLOCK_RP["Clock_rp2040"] --> CLOCK_API
+    CLOCK_RP --> PICO_TIME["Pico SDK time_us_64"]
+
+    TEST["Unity native test"] --> NODE
+```
+
+### 外部依存
+
+| 依存 | 用途 | 導入元 |
+|---|---|---|
+| maxgerhardt PlatformIO RP2040 platform | Pico向けツールチェーンとArduino-Pico統合 | `platformio.ini`の`platform` |
+| Earle Philhower Arduino-Pico | RP2040 Arduinoコア、FreeRTOS、SPI、Pico SDK連携 | PlatformIOの`framework = arduino` |
+| FreeRTOS | Core 0固定CANタスクと10 ms周期実行 | Arduino-Pico同梱。`FreeRTOS.h`の使用で有効化 |
+| ACAN2517FD 2.1.16 | MCP2518FD初期化、送受信FIFO、割り込み処理 | `platformio.ini`の`lib_deps` |
+| Pico SDK | 4 MHz GPOUT、割り込み保護、64ビット時刻 | Arduino-Pico経由 |
+| Unity | `CanTestNode`のnativeテスト | PlatformIOの`test_framework = unity` |
+
+ビルドとテストは次のコマンドで確認できます。
+
+```powershell
+pio run -e nodeA -e nodeB
+pio test -e native
+```
 
 ## 配線構成
 
@@ -188,19 +306,33 @@ CLKO/SOF、INT0、INT1は未接続です。
 
 ExternalLoopBackのままでは自分のIDを受信します。通常動作では必ず相手のIDを受信していることを確認してください。
 
-### FreeRTOSへ移行する場合
+### FreeRTOS実行上の注意
 
-- 時刻源は`time_us_64()`のまま使用する。`millis()`やRTOS tickは同期時刻に使わない。
-- CAN初期化、送受信、MCP2518FD割り込みはCore 0へ固定した1タスクに集約する。
-- ACAN2517FDのSPIと内部FIFOを複数タスクや複数コアから直接触らない。
-- 他タスクへ同期オフセットを渡す場合は、深さ1のFreeRTOSキューを使う。
+- `setup()`でCANを初期化してから、以後の送受信をCore 0固定のCANタスクへ集約している。MCP2518FD割り込みも同じCore 0で処理する。
+- CANタスクは周期待機後に`processNodeCycle()`を呼ぶだけとし、1周期分の入出力処理を分離している。
+- CANタスクは`vTaskDelayUntil()`で10 msごとに起床する。周期送信の判定にはRTOS tickではなく64ビットの`clock_now_us()`を使う。
+- `clock_now_us()`の実機実装はRP2040の`time_us_64()`を使う。32ビットの`micros()`と異なり約71.6分では周回しない。
+- ACAN2517FDのSPIと内部FIFOを他タスクやCore 1から直接触らない。
+- `NodeState`はCANタスクだけが更新する。他タスクへ値を渡す必要が出た時点で深さ1のFreeRTOSキューを追加する。
+- レイヤーとnativeテストの詳細は「ソフトウェア構成」を参照する。
 
 ### 現在の制限
 
 - SYNCの送信時刻は`tryToSend()`直前であり、調停待ちと送信時間を含む。
 - 受信時刻は直近のINT割り込み時刻を1個だけ保持する。高負荷で複数フレームが滞留する用途には向かない。
+- `clock_now_us()`は再起動すると0へ戻る。UTCや再起動をまたぐログ時刻は別途保持する必要がある。
 - ペイロードはRP2040同士を前提としたlittle-endian。異種MCUと接続する場合はバイトオーダーを明示的に変換する。
 - クラシックCAN専用コントローラ（MCP2515など）を同じバスへ接続しない。CAN FDフレームをエラーとして扱う可能性がある。
+
+## 詰まったこと
+
+| 症状 | 原因 | 解決 |
+|---|---|---|
+| FreeRTOS APIがリンクされない | ソースから`FreeRTOS.h`を読まない構成ではArduino-Picoが非RTOS側を選ぶ | RTOS実行部で`FreeRTOS.h`をインクルードする |
+| `undefined reference to setup/loop` | `main.cpp`が`Arduino.h`を読まず、Arduino入口のリンケージが一致しない | `main.cpp`で`Arduino.h`をインクルードする |
+| nativeテストで`Unknown board ID 'pico'` | 共通の`[env]`からPico設定まで継承していた | Pico設定を`[pico]`へ分離し、native環境から継承させない |
+| Unityで`setUp/tearDown`が未定義になる | 空でもUnityが両関数を要求する | テスト実行ファイルへ空の`setUp()`と`tearDown()`を置く |
+| Core 1から触るとISR時刻の保護が崩れる | `save_and_disable_interrupts()`が止めるのは実行中コアの割り込みだけ | CAN、ISR、`NodeState`をCore 0の単一タスクへ集約する |
 
 ## 失敗モード
 

@@ -1,119 +1,102 @@
-#include <ACAN2517FD.h>
 #include <Arduino.h>
-#include <SPI.h>
-#include <hardware/clocks.h>
-#include <hardware/sync.h>
-#include <pico/time.h>
+#include <FreeRTOS.h>
+#include <task.h>
 
-static const byte PIN_SCK  = 2;   // -> MCP2518FD SCK
-static const byte PIN_MOSI = 3;   // -> MCP2518FD SDI
-static const byte PIN_MISO = 4;   // <- MCP2518FD SDO
-static const byte PIN_CS   = 5;   // -> MCP2518FD nCS
-static const byte PIN_INT  = 6;   // <- MCP2518FD INT
-static const byte PIN_CLK  = 21;  // -> MCP2518FD OSC1（GPOUT0固定）
-static const byte PIN_NODE = 15;  // GNDに落とした側がノードB
+#include "canlink/CanBus.h"
+#include "clock/Clock.h"
+#include "hw/BoardHw.h"
+#include "logic/CanTestNode.h"
 
-ACAN2517FD can(PIN_CS, SPI, PIN_INT);
+namespace {
+NodeState gNode;
 
-static uint32_t gMyId, gNextSend = 0, gTx = 0, gRx = 0;
-static bool gIsMaster = false;
-static uint32_t gNextSync = 0;
-static volatile uint64_t gRxIsrUs = 0;
-static int64_t gClockOffsetUs = 0;
+/**
+ * @brief CAN入出力とノードロジックを1回実行。
+ * @details 処理の流れ: 現在時刻取得 --> RX排出 --> 状態更新・記録
+ *          --> TX収集 --> 送信・結果報告。
+ * @param[in,out] node 更新対象のノード状態。
+ * @return なし。
+ */
+void processNodeCycle(NodeState* node) {
+    // この処理周期で送信判定に使用するハードウェア時刻を1回だけ取得。
+    const uint64_t nowUs = clock_now_us();
 
-static constexpr uint32_t ID_SYNC = 0x100;
-static constexpr int64_t SYNC_PATH_DELAY_US = 0;  // Calibrate if one-way accuracy matters.
+    // 周期送信処理の前に、キューにあるすべてのRXフレームを排出。
+    CanFrame rx;
+    while (canbus_receive(&rx)) {
+        // 一元管理しているNodeStateへフレームを適用し、結果を記録。
+        const RxEvent event = can_test_node_on_frame(node, rx);
+        board_hw_log_rx(*node, rx, event);
+    }
 
-static uint64_t synchronizedTimeUs() {
-    return static_cast<uint64_t>(static_cast<int64_t>(time_us_64()) + gClockOffsetUs);
+    // 取得済みの現在時刻で送信期限を迎えたフレームを収集。
+    CanFrame framesToSend[2];
+    const size_t frameCount = can_test_node_collect_tx(
+        node, framesToSend, 2, nowUs);
+    for (size_t i = 0; i < frameCount; ++i) {
+        // 各フレームを送信し、結果をNodeStateの診断情報へ反映。
+        const bool sent = canbus_send(framesToSend[i]);
+        can_test_node_on_tx_result(node, framesToSend[i], sent);
+        if (!sent) board_hw_log_tx_failure(framesToSend[i]);
+    }
 }
 
+/**
+ * @brief Core 0でノード処理を一定周期に実行。
+ * @details 処理の流れ: 周期待機 --> ノード処理1周期を実行 --> 周期待機。
+ * @param[in] unusedContext FreeRTOSから渡される未使用のタスク引数。
+ * @return なし。このタスクは終了しない。
+ */
+void taskNode(void* unusedContext) {
+    // このタスクではFreeRTOSのタスク引数を使用しない。
+    (void)unusedContext;
+
+    // 周期待機に使うRTOSの絶対ウェイク基準を設定。
+    TickType_t lastWake = xTaskGetTickCount();
+
+    for (;;) {
+        // 絶対時刻基準の10 ms周期で待機。
+        vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(10));
+
+        // 待機後に、CAN入出力とノードロジックを1回実行。
+        processNodeCycle(&gNode);
+    }
+}
+}
+
+/**
+ * @brief 基板、CANバス、ノード状態、CANタスクを初期化。
+ * @details 処理の流れ: 基板設定 --> CAN初期化 --> 状態初期化 --> タスク作成
+ *          --> Core 0アフィニティ設定。
+ * @return なし。
+ */
 void setup() {
-    Serial.begin(115200);
-    delay(2000);  // USB CDC列挙待ち（while(!Serial)は使わない）
+    // 基板のストラップを読み取り、シリアル出力アダプターを初期化。
+    const NodeConfig config = board_hw_init();
 
-    pinMode(PIN_NODE, INPUT_PULLUP);
-    const bool isB = (digitalRead(PIN_NODE) == LOW);
-    gIsMaster      = !isB;
-    gMyId          = isB ? 0x202 : 0x201;
-    Serial.printf("Node %c (id=0x%03lX)\n", isB ? 'B' : 'A', gMyId);
+    // いずれかのタスクがバスへアクセスする前にMCP2518FDを初期化。
+    const uint32_t canError = canbus_init();
+    if (canError != 0) board_hw_fatal_can(canError);
 
-    // (1) MCP2518FDへ4MHz供給: XOSC 12MHz / 3。必ずbeginより前。
-    clock_gpio_init(PIN_CLK, CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_XOSC_CLKSRC, 3);
-    delay(5);
+    // バスの準備完了後に、永続状態を一元管理する領域を初期化。
+    can_test_node_init(&gNode, config, clock_now_us());
+    board_hw_log_ready(config);
 
-    // (2) SPI0のピンを確定させてからbegin
-    SPI.setSCK(PIN_SCK);
-    SPI.setTX(PIN_MOSI);
-    SPI.setRX(PIN_MISO);
-    SPI.begin();
-
-    // (3) 仲裁500k / データ500k（x1なのでBRSは実質無効）
-    ACAN2517FDSettings settings(ACAN2517FDSettings::OSC_4MHz10xPLL, 500UL * 1000, DataBitRateFactor::x1);
-    settings.mDriverTransmitFIFOSize = 4;
-    settings.mDriverReceiveFIFOSize  = 16;
-    // これを有効化するとループバックテスト
-    // settings.mRequestedMode          = ACAN2517FDSettings::ExternalLoopBack;
-    // mRequestedModeは既定でNormal CAN FD。触らない。
-
-    const uint32_t err = can.begin(settings, [] {
-        gRxIsrUs = time_us_64();
-        can.isr();
-    });
-    if (err) {
-        Serial.printf("CAN init failed: 0x%lX\n", err);
-        while (true) delay(1000);  // 黙って進まない
+    // 唯一のCAN管理タスクを作成してからCore 0へのアフィニティを設定。
+    TaskHandle_t task = nullptr;
+    if (xTaskCreate(taskNode, "Node", 1024, nullptr,
+                    tskIDLE_PRIORITY + 2, &task) != pdPASS) {
+        board_hw_fatal_task();
     }
-    Serial.println("CAN ready");
-    gNextSync = millis() + 250;  // Keep SYNC out of the periodic data frame's TX queue.
+    vTaskCoreAffinitySet(task, 1u << 0);
 }
 
+/**
+ * @brief 起動後はArduinoのloopタスクを待機。
+ * @details 処理の流れ: Arduino loop --> RTOS遅延 --> Arduino loop。
+ * @return なし。
+ */
 void loop() {
-    if (gIsMaster && millis() >= gNextSync) {
-        gNextSync = millis() + 1000;
-
-        CANFDMessage msg;
-        msg.id   = ID_SYNC;
-        msg.type = CANFDMessage::CANFD_NO_BIT_RATE_SWITCH;
-        msg.len  = sizeof(uint64_t);
-        const uint64_t t1 = time_us_64();
-        memcpy(msg.data, &t1, sizeof(t1));
-
-        if (!can.tryToSend(msg))
-            Serial.println("SYNC TX FIFO full");
-    }
-
-    if (millis() >= gNextSend) {
-        gNextSend = millis() + 500;
-
-        CANFDMessage msg;
-        msg.id   = gMyId;
-        msg.type = CANFDMessage::CANFD_NO_BIT_RATE_SWITCH;
-        msg.len  = 8;
-        memcpy(msg.data, &gTx, sizeof(gTx));
-
-        if (can.tryToSend(msg))
-            gTx++;
-        else
-            Serial.println("TX FIFO full -- ACKが返っていない可能性");
-    }
-
-    CANFDMessage rx;
-    if (can.receive(rx)) {
-        gRx++;
-        const uint32_t irqState = save_and_disable_interrupts();
-        const uint64_t t3 = gRxIsrUs;
-        restore_interrupts(irqState);
-
-        if (!gIsMaster && rx.id == ID_SYNC && rx.len == sizeof(uint64_t)) {
-            uint64_t t1;
-            memcpy(&t1, rx.data, sizeof(t1));
-            gClockOffsetUs = static_cast<int64_t>(t1) + SYNC_PATH_DELAY_US - static_cast<int64_t>(t3);
-            Serial.printf("SYNC offset=%lld us now=%llu us\n", (long long)gClockOffsetUs, (unsigned long long)synchronizedTimeUs());
-        } else {
-            uint32_t v = 0;
-            memcpy(&v, rx.data, sizeof(v));
-            Serial.printf("RX id=0x%03lX len=%u payload=%lu (tx=%lu rx=%lu)\n", (unsigned long)rx.id, rx.len, (unsigned long)v, (unsigned long)gTx, (unsigned long)gRx);
-        }
-    }
+    // 未使用のArduino loopタスクをRTOSスケジューラーへ譲る。
+    vTaskDelay(pdMS_TO_TICKS(1000));
 }
