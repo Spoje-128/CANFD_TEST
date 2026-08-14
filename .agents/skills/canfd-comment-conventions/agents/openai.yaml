@@ -1,0 +1,4 @@
+interface:
+  display_name: "CAN FDコメント規約"
+  short_description: "CAN FDコードの日本語コメントとREADMEを維持する規約"
+  default_prompt: "Use $canfd-comment-conventions to update this repository while preserving and maintaining its Japanese comments."
