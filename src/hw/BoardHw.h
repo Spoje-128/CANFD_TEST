@@ -39,6 +39,15 @@ void board_hw_log_rx(const NodeState& state, const CanFrame& frame,
 void board_hw_log_tx_failure(const CanFrame& frame);
 
 /**
+ * @brief CAN診断値と受信データ鮮度を周期サマリとして報告。
+ * @details 処理の流れ: 1秒レート制限 --> NodeStateスナップショット整形
+ *          --> CAN状態と鮮度を1行出力。
+ * @param[in] state 読み取り専用のノード状態。
+ * @return なし。
+ */
+void board_hw_log_status(const NodeState& state);
+
+/**
  * @brief CAN初期化エラーを報告し、ノードを停止。
  * @details 処理の流れ: エラーコード出力 --> 永久待機。
  * @param[in] error ACAN2517FDが返したエラービットマスク。

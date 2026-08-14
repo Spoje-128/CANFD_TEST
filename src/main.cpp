@@ -18,9 +18,6 @@ NodeState gNode;
  * @return なし。
  */
 void processNodeCycle(NodeState* node) {
-    // この処理周期で送信判定に使用するハードウェア時刻を1回だけ取得。
-    const uint64_t nowUs = clock_now_us();
-
     // 周期送信処理の前に、キューにあるすべてのRXフレームを排出。
     CanFrame rx;
     while (canbus_receive(&rx)) {
@@ -28,6 +25,10 @@ void processNodeCycle(NodeState* node) {
         const RxEvent event = can_test_node_on_frame(node, rx);
         board_hw_log_rx(*node, rx, event);
     }
+
+    // RX排出後の実時刻とCAN診断値から、鮮度と通信状態を更新。
+    const uint64_t nowUs = clock_now_us();
+    can_test_node_step(node, canbus_status(), nowUs);
 
     // 取得済みの現在時刻で送信期限を迎えたフレームを収集。
     CanFrame framesToSend[2];
@@ -39,6 +40,9 @@ void processNodeCycle(NodeState* node) {
         can_test_node_on_tx_result(node, framesToSend[i], sent);
         if (!sent) board_hw_log_tx_failure(framesToSend[i]);
     }
+
+    // 高頻度RAW出力を避け、CAN診断と鮮度を周期サマリとして報告。
+    board_hw_log_status(*node);
 }
 
 /**

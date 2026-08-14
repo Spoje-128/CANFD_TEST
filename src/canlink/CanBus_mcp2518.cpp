@@ -19,9 +19,44 @@ constexpr byte kPinClock = 21;
 
 ACAN2517FD gCan(kPinCs, SPI, kPinInt);
 volatile uint64_t gRxIsrUs = 0;
+bool gBusOff = false;
+uint32_t gBusOffCount = 0;
+uint32_t gTxDropCount = 0;
+
+CanFrameType toCanFrameType(CANFDMessage::Type type) {
+    switch (type) {
+        case CANFDMessage::CAN_REMOTE:
+            return CanFrameType::Remote;
+        case CANFDMessage::CAN_DATA:
+            return CanFrameType::ClassicData;
+        case CANFDMessage::CANFD_WITH_BIT_RATE_SWITCH:
+            return CanFrameType::FdBitRateSwitch;
+        case CANFDMessage::CANFD_NO_BIT_RATE_SWITCH:
+        default:
+            return CanFrameType::FdNoBitRateSwitch;
+    }
+}
+
+CANFDMessage::Type toDriverFrameType(CanFrameType type) {
+    switch (type) {
+        case CanFrameType::Remote:
+            return CANFDMessage::CAN_REMOTE;
+        case CanFrameType::ClassicData:
+            return CANFDMessage::CAN_DATA;
+        case CanFrameType::FdBitRateSwitch:
+            return CANFDMessage::CANFD_WITH_BIT_RATE_SWITCH;
+        case CanFrameType::FdNoBitRateSwitch:
+        default:
+            return CANFDMessage::CANFD_NO_BIT_RATE_SWITCH;
+    }
+}
 }
 
 uint32_t canbus_init() {
+    gBusOff = false;
+    gBusOffCount = 0;
+    gTxDropCount = 0;
+
     // XOSCからMCPクロックを開始し、PLLが安定するまで待機。
     clock_gpio_init(kPinClock,
                     CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_XOSC_CLKSRC, 3);
@@ -64,20 +99,41 @@ bool canbus_receive(CanFrame* frame) {
     frame->len = message.len;
     std::memcpy(frame->data, message.data, message.len);
     frame->rxTimestampUs = rxTimestampUs;
+    frame->extended = message.ext;
+    frame->type = toCanFrameType(message.type);
     return true;
 }
 
 bool canbus_send(const CanFrame& frame) {
-    // バス境界でサイズ超過したアプリケーションフレームを拒否。
-    if (frame.len > sizeof(frame.data)) return false;
+    // バス境界でCAN ID、フレーム種別、DLCにできない長さを拒否。
+    if (!can_frame_is_valid_for_send(frame)) {
+        ++gTxDropCount;
+        return false;
+    }
 
     // アプリケーションフレームをACAN2517FDの送信用表現へ変換。
     CANFDMessage message;
     message.id = frame.id;
-    message.type = CANFDMessage::CANFD_NO_BIT_RATE_SWITCH;
+    message.ext = frame.extended;
+    message.type = toDriverFrameType(frame.type);
     message.len = frame.len;
     std::memcpy(message.data, frame.data, frame.len);
 
     // CAN管理タスクをブロックせずにキューへ追加。
-    return gCan.tryToSend(message);
+    const bool sent = gCan.tryToSend(message);
+    if (!sent) ++gTxDropCount;
+    return sent;
+}
+
+CanBusStatus canbus_status() {
+    // MCP2518FD CiTREC.TXBO(bit 21)から現在のbus-off状態を取得。
+    const bool busOff = (gCan.errorCounters() & (1u << 21)) != 0;
+    if (busOff && !gBusOff) ++gBusOffCount;
+    gBusOff = busOff;
+
+    // ponytail: 10 msポーリングで遷移を数える。より短い事象が問題ならCANエラー割り込みへ移す。
+    return {gBusOff,
+            gBusOffCount,
+            gCan.hardwareReceiveBufferOverflowCount(),
+            gTxDropCount};
 }

@@ -7,6 +7,15 @@ constexpr uint64_t kDataPeriodUs = 500'000;
 constexpr uint64_t kSyncPeriodUs = 1'000'000;
 constexpr uint64_t kInitialSyncDelayUs = 250'000;
 
+bool isExpectedFrameType(const CanFrame& frame) {
+    return !frame.extended
+        && frame.type == CanFrameType::FdNoBitRateSwitch;
+}
+
+uint32_t peerCanId(const NodeState& state) {
+    return state.config.nodeId == kNodeACanId ? kNodeBCanId : kNodeACanId;
+}
+
 /**
  * @brief 指定長の空アプリケーションフレームを作成。
  * @details 処理の流れ: ゼロ初期化 --> CAN ID設定 --> ペイロード長設定。
@@ -40,9 +49,12 @@ RxEvent can_test_node_on_frame(NodeState* state, const CanFrame& frame) {
     ++state->rxCount;
 
     // SYNCはフォロワーでのみ分類し、マスター自身は補正しない。
-    if (!state->config.timeMaster && frame.id == kSyncCanId) {
+    if (frame.id == kSyncCanId) {
+        if (state->config.timeMaster) return RxEvent::Ignored;
+
         // デコードする前に、uint64_tタイムスタンプのペイロード全体を検証。
-        if (frame.len != sizeof(uint64_t)) {
+        if (!isExpectedFrameType(frame)
+                || frame.len != sizeof(uint64_t)) {
             ++state->invalidRxCount;
             return RxEvent::Invalid;
         }
@@ -53,12 +65,17 @@ RxEvent can_test_node_on_frame(NodeState* state, const CanFrame& frame) {
         state->clockOffsetUs = static_cast<int64_t>(masterTxUs)
                              + kSyncPathDelayUs
                              - static_cast<int64_t>(frame.rxTimestampUs);
+        state->lastSyncRxUs = frame.rxTimestampUs;
         state->clockSynced = true;
         return RxEvent::Sync;
     }
 
+    // この2ノード試験でproducerにならないCAN IDは状態へ反映しない。
+    if (frame.id != peerCanId(*state)) return RxEvent::Ignored;
+
     // 通常のデータフレームに含まれるuint32_tテストカウンターを検証。
-    if (frame.len < sizeof(uint32_t)) {
+    if (!isExpectedFrameType(frame)
+            || frame.len != kCanFdMaxPayloadLength) {
         ++state->invalidRxCount;
         return RxEvent::Invalid;
     }
@@ -67,7 +84,23 @@ RxEvent can_test_node_on_frame(NodeState* state, const CanFrame& frame) {
     state->lastRxId = frame.id;
     std::memcpy(&state->lastRxPayload, frame.data,
                 sizeof(state->lastRxPayload));
+    state->lastDataRxUs = frame.rxTimestampUs;
+    state->dataValid = true;
     return RxEvent::Data;
+}
+
+void can_test_node_step(NodeState* state, CanBusStatus canStatus,
+                        uint64_t nowUs) {
+    state->canStatus = canStatus;
+
+    if (state->dataValid
+            && nowUs - state->lastDataRxUs > kDataTimeoutUs) {
+        state->dataValid = false;
+    }
+    if (state->clockSynced
+            && nowUs - state->lastSyncRxUs > kSyncTimeoutUs) {
+        state->clockSynced = false;
+    }
 }
 
 size_t can_test_node_collect_tx(NodeState* state, CanFrame* framesToSend,
@@ -99,10 +132,8 @@ size_t can_test_node_collect_tx(NodeState* state, CanFrame* framesToSend,
 
 void can_test_node_on_tx_result(NodeState* state, const CanFrame& frame,
                                 bool sent) {
-    // 拒否されたフレームを有限長キューのドロップとして診断用にカウント。
-    if (!sent) {
-        ++state->txDropCount;
-    } else if (frame.id == state->config.nodeId) {
+    // 成功したデータフレームだけを数え、drop数はCAN層で一元管理。
+    if (sent && frame.id == state->config.nodeId) {
         // 成功したデータフレームだけをカウント。SYNCにはペイロードカウンターがない。
         ++state->txCount;
     }

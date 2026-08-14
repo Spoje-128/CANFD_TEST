@@ -113,7 +113,7 @@ ACAN2517FDは`DataBitRateFactor::x1`を正しく扱える2.1.16以降を使用�
 |---|---|---|
 | `nodeA` | Raspberry Pi Pico | `monitor_port = COM11` |
 | `nodeB` | Raspberry Pi Pico | `monitor_port = COM12` |
-| `native` | PC | `src/logic/CanTestNode.cpp`のUnityテスト |
+| `native` | PC | fake bus/clockを使うノードロジックとE2EのUnityテスト |
 
 `nodeA`と`nodeB`のビルド内容は同じです。実行時のノード役割は環境名ではなく、GP15のストラップ状態で決まります。
 
@@ -125,8 +125,10 @@ ACAN2517FDは`DataBitRateFactor::x1`を正しく扱える2.1.16以降を使用�
 src/main.cpp                     NodeState構築、FreeRTOSタスク生成、各層の接続
 src/canlink/CanBus.h             HW非依存のCanFrame型とCAN関数宣言
 src/canlink/CanBus_mcp2518.cpp  MCP2518FD、SPI、ISR、CanFrame変換
+src/canlink/CanBus_fake.cpp     native用の固定長RX/TXリングとCAN診断
 src/clock/Clock.h                64ビット単調増加時刻の関数宣言
 src/clock/Clock_rp2040.cpp      time_us_64()を使う実機時計
+src/clock/Clock_fake.cpp        nativeテストから手動で進める仮想時計
 src/logic/                       NodeState、周期送信、受信処理、簡易時刻同期
 src/hw/                          GP15設定とシリアル出力
 test/test_node_logic/            HWを使わないNodeStateのnativeテスト
@@ -157,6 +159,11 @@ flowchart TB
         BOARD["BoardHw.cpp<br/>GP15 / Serial"]
     end
 
+    subgraph FAKES["nativeアダプター層"]
+        CAN_FAKE["CanBus_fake.cpp<br/>RX注入 / TX取得 / 診断"]
+        CLOCK_FAKE["Clock_fake.cpp<br/>仮想時刻"]
+    end
+
     MAIN --> NODE
     MAIN --> CAN_API
     MAIN --> CLOCK_API
@@ -165,11 +172,15 @@ flowchart TB
     CAN_MCP -. 実装 .-> CAN_API
     CAN_MCP --> CLOCK_API
     CLOCK_RP -. 実装 .-> CLOCK_API
+    CAN_FAKE -. 実装 .-> CAN_API
+    CLOCK_FAKE -. 実装 .-> CLOCK_API
     BOARD --> NODE
     BOARD --> CLOCK_API
 ```
 
-`logic`はArduino、FreeRTOS、SPI、MCP2518FDへ依存しません。現在のnative環境は`CanTestNode.cpp`だけをビルドし、仮想時刻を関数引数として渡します。fake busとfake clockはまだ実装していません。
+`logic`はArduino、FreeRTOS、SPI、MCP2518FDへ依存しません。native環境では`CanBus_fake.cpp`と`Clock_fake.cpp`をリンクし、受信注入から状態更新、周期処理、送信フレーム取得までを実機と同じ関数形でE2Eテストします。実機環境ではPlatformIOの`build_src_filter`でfake実装を除外します。
+
+受信データはstandard CAN FD・BRSなし・期待ID/DLCだけを状態へ反映し、未知IDは無視します。データは最終成功から1.5秒、SYNCは3秒でvalidityを解除します。CAN層は`busOff`、`busOffCount`、`rxOverflowCount`、`txDropCount`を`CanBusStatus`として返し、`NodeState`へ周期的に保存します。
 
 ### モジュール依存関係
 
@@ -199,7 +210,11 @@ flowchart LR
     CLOCK_RP["Clock_rp2040"] --> CLOCK_API
     CLOCK_RP --> PICO_TIME["Pico SDK time_us_64"]
 
+    CAN_FAKE["CanBus_fake"] --> CAN_API
+    CLOCK_FAKE["Clock_fake"] --> CLOCK_API
     TEST["Unity native test"] --> NODE
+    TEST --> CAN_FAKE
+    TEST --> CLOCK_FAKE
 ```
 
 ### 外部依存
@@ -316,6 +331,7 @@ ExternalLoopBackのままでは自分のIDを受信します。通常動作で�
 - `clock_now_us()`の実機実装はRP2040の`time_us_64()`を使う。32ビットの`micros()`と異なり約71.6分では周回しない。
 - ACAN2517FDのSPIと内部FIFOを他タスクやCore 1から直接触らない。
 - `NodeState`はCANタスクだけが更新する。他タスクへ値を渡す必要が出た時点で深さ1のFreeRTOSキューを追加する。
+- RXの個別ログはレート制限し、CAN診断4値とデータ/SYNC鮮度は1秒周期のサマリで出力する。
 - レイヤーとnativeテストの詳細は「ソフトウェア構成」を参照する。
 
 ### 現在の制限

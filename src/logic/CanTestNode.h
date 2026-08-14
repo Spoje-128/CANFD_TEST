@@ -7,6 +7,11 @@
 
 constexpr uint32_t kSyncCanId = 0x100;
 constexpr int64_t kSyncPathDelayUs = 0;  // 組み立てたバス上で校正。
+constexpr uint32_t kNodeACanId = 0x201;
+constexpr uint32_t kNodeBCanId = 0x202;
+// 3周期欠落で無効化し、一時的な1〜2フレーム欠落では表示を凍結させない。
+constexpr uint64_t kDataTimeoutUs = 1'500'000;
+constexpr uint64_t kSyncTimeoutUs = 3'000'000;
 
 struct NodeConfig {
     uint32_t nodeId = 0;
@@ -20,11 +25,14 @@ struct NodeState {
     uint64_t nextSyncTxUs = 0;
     uint32_t txCount = 0;
     uint32_t rxCount = 0;
-    uint32_t txDropCount = 0;
     uint32_t invalidRxCount = 0;
     uint32_t lastRxId = 0;
     uint32_t lastRxPayload = 0;
+    uint64_t lastDataRxUs = 0;
+    uint64_t lastSyncRxUs = 0;
     int64_t clockOffsetUs = 0;
+    CanBusStatus canStatus;
+    bool dataValid = false;
     bool clockSynced = false;
 };
 
@@ -32,6 +40,7 @@ enum class RxEvent {
     Data,
     Sync,
     Invalid,
+    Ignored,
 };
 
 /**
@@ -54,6 +63,18 @@ void can_test_node_init(NodeState* state, NodeConfig config, uint64_t nowUs);
  * @return フレームの処理結果。
  */
 RxEvent can_test_node_on_frame(NodeState* state, const CanFrame& frame);
+
+/**
+ * @brief 実測時刻とCAN診断値からノードの鮮度状態を更新。
+ * @details 処理の流れ: CAN診断保存 --> データ最終成功時刻の期限確認
+ *          --> SYNC最終成功時刻の期限確認。
+ * @param[in,out] state 更新対象のノード状態。
+ * @param[in] canStatus CAN層から取得した現在の診断スナップショット。
+ * @param[in] nowUs 鮮度判定に使用するローカル時刻[us]。
+ * @return なし。
+ */
+void can_test_node_step(NodeState* state, CanBusStatus canStatus,
+                        uint64_t nowUs);
 
 /**
  * @brief 送信期限を迎えたフレームを収集。

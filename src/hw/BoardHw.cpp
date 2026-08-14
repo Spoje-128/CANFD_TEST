@@ -6,6 +6,16 @@
 
 namespace {
 constexpr byte kPinNode = 15;
+constexpr uint64_t kLogPeriodUs = 1'000'000;
+uint64_t gNextDataLogUs = 0;
+uint64_t gNextInvalidLogUs = 0;
+uint64_t gNextStatusLogUs = 0;
+
+bool logDue(uint64_t* nextLogUs, uint64_t nowUs) {
+    if (nowUs < *nextLogUs) return false;
+    *nextLogUs = nowUs + kLogPeriodUs;
+    return true;
+}
 }
 
 NodeConfig board_hw_init() {
@@ -31,6 +41,8 @@ void board_hw_log_ready(const NodeConfig& config) {
 
 void board_hw_log_rx(const NodeState& state, const CanFrame& frame,
                      RxEvent event) {
+    if (event == RxEvent::Ignored) return;
+
     // デコードしたイベントを分類してから、イベント固有の状態を整形。
     if (event == RxEvent::Sync) {
         // SYNCのクロックオフセットと現在の同期時刻を出力。
@@ -39,7 +51,8 @@ void board_hw_log_rx(const NodeState& state, const CanFrame& frame,
                       static_cast<unsigned long long>(
                           can_test_node_synchronized_time_us(
                               state, clock_now_us())));
-    } else if (event == RxEvent::Data) {
+    } else if (event == RxEvent::Data
+            && logDue(&gNextDataLogUs, clock_now_us())) {
         // 有効なデータフレームのペイロードとカウンターを出力。
         Serial.printf("RX id=0x%03lX len=%u payload=%lu "
                       "(tx=%lu rx=%lu)\n",
@@ -47,7 +60,8 @@ void board_hw_log_rx(const NodeState& state, const CanFrame& frame,
                       static_cast<unsigned long>(state.lastRxPayload),
                       static_cast<unsigned long>(state.txCount),
                       static_cast<unsigned long>(state.rxCount));
-    } else {
+    } else if (event == RxEvent::Invalid
+            && logDue(&gNextInvalidLogUs, clock_now_us())) {
         // 拒否したフレームのIDと長さを出力。
         Serial.printf("RX invalid id=0x%03lX len=%u\n",
                       static_cast<unsigned long>(frame.id), frame.len);
@@ -59,6 +73,21 @@ void board_hw_log_tx_failure(const CanFrame& frame) {
     Serial.println(frame.id == kSyncCanId
                        ? "SYNC TX FIFO full"
                        : "TX FIFO full -- ACK may be missing");
+}
+
+void board_hw_log_status(const NodeState& state) {
+    const uint64_t nowUs = clock_now_us();
+    if (!logDue(&gNextStatusLogUs, nowUs)) return;
+
+    // CAN層の4診断値と、値を保持したまま期限切れを識別する鮮度を出力。
+    Serial.printf("CAN busOff=%u busOffCount=%lu rxOverflow=%lu txDrop=%lu "
+                  "dataValid=%u clockSynced=%u invalidRx=%lu\n",
+                  state.canStatus.busOff,
+                  static_cast<unsigned long>(state.canStatus.busOffCount),
+                  static_cast<unsigned long>(state.canStatus.rxOverflowCount),
+                  static_cast<unsigned long>(state.canStatus.txDropCount),
+                  state.dataValid, state.clockSynced,
+                  static_cast<unsigned long>(state.invalidRxCount));
 }
 
 [[noreturn]] void board_hw_fatal_can(uint32_t error) {
