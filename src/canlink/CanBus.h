@@ -2,10 +2,12 @@
 
 #include <stdint.h>
 
+constexpr uint8_t kCanFdMaxPayloadLength = 64;
+
 struct CanFrame {
     uint32_t id = 0;
     uint8_t len = 0;
-    uint8_t data[64] = {};
+    uint8_t data[kCanFdMaxPayloadLength] = {};
     uint64_t rxTimestampUs = 0;
 };
 

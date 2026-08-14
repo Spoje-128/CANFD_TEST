@@ -8,18 +8,19 @@ constexpr uint64_t kSyncPeriodUs = 1'000'000;
 constexpr uint64_t kInitialSyncDelayUs = 250'000;
 
 /**
- * @brief 空の8バイトアプリケーションフレームを作成。
+ * @brief 指定長の空アプリケーションフレームを作成。
  * @details 処理の流れ: ゼロ初期化 --> CAN ID設定 --> ペイロード長設定。
  * @param[in] id フレームへ設定するCAN ID。
+ * @param[in] length フレームのペイロード長。
  * @return IDと長さを設定したフレーム。
  */
-CanFrame makeFrame(uint32_t id) {
+CanFrame makeFrame(uint32_t id, uint8_t length) {
     // 未使用のペイロードバイトを含むフレーム全体をゼロ初期化。
     CanFrame frame;
 
-    // 指定されたCAN IDと、テストプロトコルで固定されたペイロード長を設定。
+    // 指定されたCAN IDとペイロード長を設定。
     frame.id = id;
-    frame.len = 8;
+    frame.len = length;
     return frame;
 }
 }
@@ -78,7 +79,7 @@ size_t can_test_node_collect_tx(NodeState* state, CanFrame* framesToSend,
     if (state->config.timeMaster && nowUs >= state->nextSyncTxUs
             && frameCount < frameCapacity) {
         state->nextSyncTxUs = nowUs + kSyncPeriodUs;
-        framesToSend[frameCount] = makeFrame(kSyncCanId);
+        framesToSend[frameCount] = makeFrame(kSyncCanId, sizeof(uint64_t));
         std::memcpy(framesToSend[frameCount].data, &nowUs, sizeof(nowUs));
         ++frameCount;
     }
@@ -86,7 +87,8 @@ size_t can_test_node_collect_tx(NodeState* state, CanFrame* framesToSend,
     // 残り容量を使って、周期ノードデータフレームの期限を確認して作成。
     if (nowUs >= state->nextDataTxUs && frameCount < frameCapacity) {
         state->nextDataTxUs = nowUs + kDataPeriodUs;
-        framesToSend[frameCount] = makeFrame(state->config.nodeId);
+        framesToSend[frameCount] = makeFrame(
+            state->config.nodeId, kCanFdMaxPayloadLength);
         std::memcpy(framesToSend[frameCount].data, &state->txCount,
                     sizeof(state->txCount));
         ++frameCount;

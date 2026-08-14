@@ -38,11 +38,13 @@ void test_master_schedules_data_and_sync() {
     TEST_ASSERT_EQUAL_size_t(1,
         can_test_node_collect_tx(&state, frames, 2, 1'000'000));
     TEST_ASSERT_EQUAL_UINT32(0x201, frames[0].id);
+    TEST_ASSERT_EQUAL_UINT8(kCanFdMaxPayloadLength, frames[0].len);
 
     // 初回SYNC期限で収集し、SYNCフレームを検証。
     TEST_ASSERT_EQUAL_size_t(1,
         can_test_node_collect_tx(&state, frames, 2, 1'250'000));
     TEST_ASSERT_EQUAL_UINT32(kSyncCanId, frames[0].id);
+    TEST_ASSERT_EQUAL_UINT8(sizeof(uint64_t), frames[0].len);
 }
 
 /**
