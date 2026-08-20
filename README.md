@@ -1,20 +1,21 @@
 # Raspberry Pi Pico + MCP2518FD CAN FD通信テスト
 
-Raspberry Pi Pico（Earle Philhowerコア）とMCP2518FDを2組使い、FreeRTOS上でCAN FD通信と簡易時刻同期を確認するPlatformIOプロジェクトです。同じファームウェアを両方のPicoへ書き込み、GP15の状態でNode A/Bを切り替えます。
+Raspberry Pi Pico（Earle Philhowerコア）とMCP2518FDを最大3組使い、FreeRTOS上でCAN FD通信、簡易時刻同期、64 byte要求/応答のRTTを確認するPlatformIOプロジェクトです。通常FDでは全Picoへ同じ`unified`ファームを書き込み、Pico固有IDからCAN IDと時刻マスターを自動決定できます。
 
 ## クイックスタート
 
-1. 下記「配線構成」のとおり2ノードを組み、CANH、CANL、GNDを接続する。
-2. Node AのGP15は未接続、Node BのGP15はGNDへ接続する。
+1. 下記「配線構成」のとおり2～3ノードを組み、CANH、CANL、GNDを接続する。
+2. バス両端の2ノードだけに120 Ω終端を置き、中間ノードの終端を外す。
 3. 電源OFFでCANH-CANL間が約60 Ωであることを確認する。
-4. Picoを1台ずつUSB接続し、それぞれへ同じファームウェアを書き込む。
+4. Picoを1台ずつUSB接続して、全台へ同じ統一ファームを書き込む。
 
    ```powershell
-   pio run -e nodeA -t upload
-   pio run -e nodeB -t upload
+   pio run -e unified -t upload
    ```
 
-5. `pio device list`で各ノードのCOMポートを調べ、2ノードを起動してシリアルモニタを開く。
+   3台とも同じコマンドと同じUF2を使用します。追加の役割ストラップや書込み時のA/B/C指定は不要です。従来の`nodeA`/`nodeB`/`nodeC`環境は、役割を固定する診断用途として残しています。
+
+5. `pio device list`で各ノードのCOMポートを調べ、全ノードを起動してシリアルモニタを開く。
 
    ```powershell
    pio device monitor --port COM11 --baud 115200
@@ -23,7 +24,7 @@ Raspberry Pi Pico（Earle Philhowerコア）とMCP2518FDを2組使い、FreeRTOS
 
    `COM11`と`COM12`は実際のポート名へ置き換えてください。
 
-Node Aに`RX id=0x202`、Node Bに`RX id=0x201`と`SYNC offset=...`が継続して表示されれば成功です。
+Node Aに`RX id=0x202`または`0x203`、Node B/Cに他ノードIDと`SYNC offset=...`が継続して表示されれば成功です。2ノード試験ではNode Cを省略できます。
 
 ## 部品一覧
 
@@ -39,7 +40,7 @@ Node Aに`RX id=0x202`、Node Bに`RX id=0x201`と`SYNC offset=...`が継続し�
 | 120 Ω終端抵抗 | 1 | WCMCU-230に実装済みなら追加不要 |
 | USBケーブルまたは3.3 V電源 | 1 | Picoへの給電・書き込み用 |
 
-2ノード試験では上記を2組と、CANH/CANL/GND用の3本の配線が必要です。
+2ノード試験では上記を2組、3ノード試験では3組用意し、全ノードのCANH/CANL/GNDを共有します。
 
 ## 仕様
 
@@ -50,10 +51,10 @@ Node Aに`RX id=0x202`、Node Bに`RX id=0x201`と`SYNC offset=...`が継続し�
 | MCU | Raspberry Pi Pico / RP2040 |
 | Arduinoコア | Earle Philhower Arduino-Pico |
 | OS | FreeRTOS SMP（Arduino-Pico同梱版） |
-| CANタスク | Core 0固定、10 ms周期、stack depth 1024 |
+| CANタスク | Core 0固定、通常10 ms周期、RTT試験1 ms周期、stack depth 1024 |
 | CANコントローラ | MCP2518FD |
-| MCP入力クロック | Pico XOSC 12 MHz ÷ 3 = 4 MHz |
-| MCPシステムクロック | 4 MHz × 内蔵PLL 10 = 40 MHz |
+| MCP入力クロック | Pico GP21 GPOUT（12 MHz XOSCを3分周）= 4 MHz |
+| MCPシステムクロック | 40 MHz（4 MHz入力を内蔵PLLで10逓倍） |
 | CANモード | Normal CAN FD |
 | Arbitration/Data bitrate | 500 kbps / 500 kbps |
 | Bit Rate Switching | なし（`DataBitRateFactor::x1`） |
@@ -65,12 +66,16 @@ SN65HVD230はCAN FD専用品ではありませんが、BRSなしの500 kbpsで�
 
 ### ノードとCAN ID
 
-| GP15 | ノード | データID | 役割 |
-|---|---|---:|---|
-| OPEN / HIGH | Node A | `0x201` | 時刻マスタ |
-| GND / LOW | Node B | `0x202` | 時刻フォロワ |
+| ファーム | データID | 識別情報 | 時刻同期役割 |
+|---|---:|---|---|
+| `unified` | `0x200`〜`0x5FF` | Pico 64 bit固有IDのFNV-1a hash下位10 bit | 起動時は全台候補、peer受信後は最小固有IDの1台だけがマスター |
+| `nodeA`系 | `0x201` | ビルド時固定 | 時刻マスター |
+| `nodeB`系 | `0x202` | ビルド時固定 | 時刻フォロワ |
+| `nodeC`系 | `0x203` | ビルド時固定 | 時刻フォロワ |
 
-両ノードは500 msごとに64バイトのCAN FD試験フレームを送信します。先頭4バイトは送信成功回数`uint32_t`、残りは未使用です。
+`unified`は64 byteデータpayloadのbyte 8〜15へPico固有IDを格納します。10 bit hashが別Picoと衝突した場合は`idCollision=1`と`Invalid`を記録するため、別の固定環境へ切り替えて回避できます。全台が起動直後にSYNC候補となるため一時的に複数のSYNCが出ますが、最初のpeerデータ交換後は固有IDが最小の1台へ集約されます。
+
+各ノードは500 msごとに64バイトのCAN FD試験フレームを送信します。先頭4バイトは送信成功回数`uint32_t`、残りは未使用です。`NodeState`は最後に受信した他ノード1台分だけを保持するため、通常3ノード表示ではB/C別の履歴を同時保持しません。
 
 ### 簡易時刻同期
 
@@ -87,6 +92,20 @@ Node Aは1秒ごとに次のSYNCフレームを送信します。
 これは動作確認用の片方向同期です。往復遅延推定、クロックドリフト補正、slew補正は行いません。固定遅延は`kSyncPathDelayUs`で実機校正できます。
 
 各Picoの`time_us_64()`はそれぞれの起動を基準に進むため、2台を同時に電源ONしない場合は、起動時刻の差が`SYNC offset`に現れます。`kSyncPathDelayUs = 0`では、表示されるoffsetに起動時刻差、CANの送信遅延、INT割り込み時刻の差が含まれます。値がほぼ一定なら通信と同期は安定しています。
+
+### 3ノードFD RTT試験
+
+`nodeA-fd-latency`、`nodeB-fd-latency`、`nodeC-fd-latency`を各Picoへ書き込むと、64 byte、500 kbps、BRSなしの要求/応答RTTを測定します。
+
+| CAN ID | 送信元 | 送信先 | Payload |
+|---:|---|---|---|
+| `0x110` | Node A | Node B/C | byte 0～3: sequence、byte 8～15: `clock_now_us()`[us] |
+| `0x111` | Node B | Node A | 要求payload 64 byteの複製 |
+| `0x112` | Node C | Node A | 要求payload 64 byteの複製 |
+
+Node Aは100 msごとに要求し、Node B/Cは1 msポーリングで受信して即時応答します。RTTの開始はNode Aが`canbus_send()`を呼ぶ直前、終了はNode Aが応答のINT割り込みへ入った時点です。この値にはNode Aの送信FIFO待ち、CAN伝送、Node B/Cの最大約1 msポーリング待ち、応答生成・送信、Node Aの受信受付が含まれ、物理的なSOF間だけの時間ではありません。
+
+`drop=0`はローカル送信FIFOが全フレームを受理したことだけを示します。現在はsequence別の応答照合、重複排除、timeoutを実装していないため、`drop=0`や`req`/`resp`の瞬間値だけで通信欠落ゼロとは判定できません。
 
 ### ビルド環境
 
@@ -111,11 +130,21 @@ ACAN2517FDは`DataBitRateFactor::x1`を正しく扱える2.1.16以降を使用�
 
 | PlatformIO環境 | 対象 | 備考 |
 |---|---|---|
+| `unified` | Raspberry Pi Pico | 固有IDでCAN IDと時刻マスターを自動決定する通常FD統一ファーム |
 | `nodeA` | Raspberry Pi Pico | `monitor_port = COM11` |
 | `nodeB` | Raspberry Pi Pico | `monitor_port = COM12` |
+| `nodeC` | Raspberry Pi Pico | Node C通常FD、1 msポーリング受信 |
+| `nodeA-simple` | Raspberry Pi Pico | FreeRTOS専用タスクを使わないNode A診断 |
+| `nodeA-classic` | Raspberry Pi Pico | Node A、Classic CAN 125 kbps |
+| `nodeB-poll` / `nodeB-rx-only` | Raspberry Pi Pico | INTを使わないNode B診断、後者は送信停止 |
+| `nodeB-classic` / `nodeB-classic-rx-only` | Raspberry Pi Pico | Node B、Classic CAN 125 kbps診断 |
+| `nodeC-classic` | Raspberry Pi Pico | Node C、Classic CAN 125 kbps診断 |
+| `nodeA-fd-latency` | Raspberry Pi Pico | 3ノードRTT要求とB/C別統計 |
+| `nodeB-fd-latency` / `nodeC-fd-latency` | Raspberry Pi Pico | 3ノードRTT応答 |
+| `loopback` / `external-loopback` | Raspberry Pi Pico | MCP内部/外部loopback診断 |
 | `native` | PC | fake bus/clockを使うノードロジックとE2EのUnityテスト |
 
-`nodeA`と`nodeB`のビルド内容は同じです。実行時のノード役割は環境名ではなく、GP15のストラップ状態で決まります。
+通常の3ノード試験では同じ`unified`を全Picoへ書き込みます。`nodeA`/`nodeB`/`nodeC`系は役割をビルド時に固定する切り分けや専用診断で使用します。
 
 ## ソフトウェア構成
 
@@ -130,11 +159,11 @@ src/clock/Clock.h                64ビット単調増加時刻の関数宣言
 src/clock/Clock_rp2040.cpp      time_us_64()を使う実機時計
 src/clock/Clock_fake.cpp        nativeテストから手動で進める仮想時計
 src/logic/                       NodeState、周期送信、受信処理、簡易時刻同期
-src/hw/                          GP15設定とシリアル出力
+src/hw/                          Pico固有ID取得、CAN ID生成、シリアル出力
 test/test_node_logic/            HWを使わないNodeStateのnativeテスト
 ```
 
-`main.cpp`は配線層です。`taskNode()`はCore 0で10 msごとに`processNodeCycle()`を呼び、同関数がCAN受信キューの排出、状態更新、期限を迎えたフレームの送信を1回ずつ実行します。
+`main.cpp`は配線層です。`taskNode()`はCore 0で通常10 ms、RTT試験1 msごとに起床し、ビルドモードに応じて通常ノード処理、loopback、RTT要求/応答のいずれかを1周期実行します。
 
 ### レイヤー分離
 
@@ -156,7 +185,7 @@ flowchart TB
     subgraph ADAPTERS["実機アダプター層"]
         CAN_MCP["CanBus_mcp2518.cpp<br/>MCP2518FD / SPI / ISR"]
         CLOCK_RP["Clock_rp2040.cpp<br/>time_us_64"]
-        BOARD["BoardHw.cpp<br/>GP15 / Serial"]
+        BOARD["BoardHw.cpp<br/>Pico unique ID / Serial"]
     end
 
     subgraph FAKES["nativeアダプター層"]
@@ -180,7 +209,7 @@ flowchart TB
 
 `logic`はArduino、FreeRTOS、SPI、MCP2518FDへ依存しません。native環境では`CanBus_fake.cpp`と`Clock_fake.cpp`をリンクし、受信注入から状態更新、周期処理、送信フレーム取得までを実機と同じ関数形でE2Eテストします。実機環境ではPlatformIOの`build_src_filter`でfake実装を除外します。
 
-受信データはstandard CAN FD・BRSなし・期待ID/DLCだけを状態へ反映し、未知IDは無視します。データは最終成功から1.5秒、SYNCは3秒でvalidityを解除します。CAN層は`busOff`、`busOffCount`、`rxOverflowCount`、`txDropCount`を`CanBusStatus`として返し、`NodeState`へ周期的に保存します。
+受信データはstandard CAN FD・BRSなし・期待ID/DLCだけを状態へ反映し、未知IDは無視します。データは最終成功から1.5秒、SYNCは3秒でvalidityを解除します。CAN層は`busOff`、`busOffCount`、`rxOverflowCount`、`txDropCount`に加え、発振器、割り込み、FIFO、filter、bus diagnostic、device IDのMCP2518FDレジスタ生値を`CanBusStatus`として返します。
 
 ### モジュール依存関係
 
@@ -263,7 +292,7 @@ Pico                 MCP2518FD              SN65HVD230
 | GP4 | ← | SDO | SPI0 MISO |
 | GP5 | → | nCS | GPIOによるCS |
 | GP6 | ← | INT | 現在の設定ではpush-pull出力 |
-| GP21 | → | OSC1 | 4 MHz、OSC2は未接続 |
+| GP21 | → | OSC1 | 12 MHz XOSCを3分周した4 MHz、OSC2は未接続 |
 | 3V3 | — | VDD | 100 nF + 1 µFでデカップリング |
 | GND | — | VSS | 共通GND |
 
@@ -283,7 +312,9 @@ CLKO/SOF、INT0、INT1は未接続です。
 - CANH同士、CANL同士、GND同士を接続する。
 - バス両端だけに120 Ω終端を入れる。2ノード構成では各ノードに1個ずつ。
 - 3ノード以上では中間ノードの終端を外す。
-- Node BだけGP15をGNDへ接続する。
+- 通常運用は全Picoへ同じ`unified`を書き込み、役割選択用の追加配線は行わない。
+- `unified`のCAN IDと時刻マスターはPico固有IDから自動決定され、起動ログへIDとUIDを表示する。
+- `nodeA`/`nodeB`/`nodeC`環境では役割をビルド時固定するため、ストラップ状態を役割選択へ使用しない。
 
 ## 注意点
 
@@ -295,9 +326,10 @@ CLKO/SOF、INT0、INT1は未接続です。
 4 MHzクロック開始 → 5 ms待機 → SPIピン設定 → SPI.begin() → can.begin()
 ```
 
-- MCP2518FDはクロックがないとレジスタ読み書き検証に失敗するため、`clock_gpio_init()`を`can.begin()`より先に実行する。
+- MCP2518FDはクロックがないとレジスタ読み書き検証に失敗するため、GP21のGPOUTを`can.begin()`より先に開始する。
 - `SPI.setSCK/setTX/setRX`は`SPI.begin()`より先に実行する。
-- GP21はPico基板から利用できるGPOUTピンとして使用している。他のGPIOへ単純には移せない。
+- GP21は`clock_gpio_init()`で12 MHz XOSCを3分周し、4 MHzを出力する。GP21はGPOUT0用途として使用するため、他の機能と競合させないこと。
+- MCP2518FDは内部PLLを有効にし、4 MHz入力を10逓倍した40 MHzでビットタイミングを生成する。
 - ライブラリはISR内でSPI通信するため、SPI0を他デバイスと共有しない。
 
 ### WCMCU-230
@@ -315,11 +347,12 @@ CLKO/SOF、INT0、INT1は未接続です。
 
 ### 動作確認
 
-問題を切り分ける場合は、`settings.mRequestedMode`を一時的に次の順で変更します。
+問題を切り分ける場合は、コードを直接変更せず次のPlatformIO環境を順に使用します。
 
-1. `InternalLoopBack`でSPIと設定値を確認する。
-2. `ExternalLoopBack`でTXCAN/RXCANとトランシーバを確認する。
-3. 設定行を削除してNormal CAN FDに戻し、2ノードで確認する。
+1. `loopback`でSPIとMCP2518FD内部経路を確認する。
+2. `external-loopback`でTXCAN/RXCANとトランシーバ手前までを確認する。
+3. `nodeA-classic`と`nodeB-classic`でClassic CAN 125 kbpsのACKと配線を確認する。
+4. `nodeA`、`nodeB`、必要なら`nodeC`へ戻してNormal CAN FDを確認する。
 
 ExternalLoopBackのままでは自分のIDを受信します。通常動作では必ず相手のIDを受信していることを確認してください。
 
@@ -327,17 +360,20 @@ ExternalLoopBackのままでは自分のIDを受信します。通常動作で�
 
 - `setup()`でCANを初期化してから、以後の送受信をCore 0固定のCANタスクへ集約している。MCP2518FD割り込みも同じCore 0で処理する。
 - CANタスクは周期待機後に`processNodeCycle()`を呼ぶだけとし、1周期分の入出力処理を分離している。
-- CANタスクは`vTaskDelayUntil()`で10 msごとに起床する。周期送信の判定にはRTOS tickではなく64ビットの`clock_now_us()`を使う。
+- CANタスクは`vTaskDelayUntil()`で通常10 ms、RTT試験1 msごとに起床する。周期送信の判定にはRTOS tickではなく64ビットの`clock_now_us()`を使う。
 - `clock_now_us()`の実機実装はRP2040の`time_us_64()`を使う。32ビットの`micros()`と異なり約71.6分では周回しない。
 - ACAN2517FDのSPIと内部FIFOを他タスクやCore 1から直接触らない。
 - `NodeState`はCANタスクだけが更新する。他タスクへ値を渡す必要が出た時点で深さ1のFreeRTOSキューを追加する。
-- RXの個別ログはレート制限し、CAN診断4値とデータ/SYNC鮮度は1秒周期のサマリで出力する。
+- RXの個別ログはレート制限し、CAN診断、MCPレジスタ生値、データ/SYNC鮮度は1秒周期のサマリで出力する。
 - レイヤーとnativeテストの詳細は「ソフトウェア構成」を参照する。
 
 ### 現在の制限
 
 - SYNCの送信時刻は`tryToSend()`直前であり、調停待ちと送信時間を含む。
 - 受信時刻は直近のINT割り込み時刻を1個だけ保持する。高負荷で複数フレームが滞留する用途には向かない。
+- RTTも送信関数直前から受信INT入口までのソフトウェア計測であり、MCP2518FDのhardware timestampは使用していない。
+- RTT試験はsequenceをpayloadへ格納するが、現状は応答照合、重複排除、timeout判定へ使用していない。
+- Node B/CのRTT応答は1 msポーリングを使うため、その待ち時間が測定値へ含まれる。
 - `clock_now_us()`は再起動すると0へ戻る。UTCや再起動をまたぐログ時刻は別途保持する必要がある。
 - ペイロードはRP2040同士を前提としたlittle-endian。異種MCUと接続する場合はバイトオーダーを明示的に変換する。
 - クラシックCAN専用コントローラ（MCP2515など）を同じバスへ接続しない。CAN FDフレームをエラーとして扱う可能性がある。
@@ -356,12 +392,18 @@ ExternalLoopBackのままでは自分のIDを受信します。通常動作で�
 
 | 症状 | 主な原因 | 確認 |
 |---|---|---|
-| `CAN init failed: 0x1` | MCP2518FDへクロックが届いていない | GP21/OSC1の4 MHz、電源、SPI配線を確認 |
+| `CAN init failed: 0x1` | MCP2518FDが設定モードへ移行しない | GP21/OSC1の4 MHz、電源、nCS、SPI配線を確認 |
+| `CAN init failed: 0x80000000` | RP2040のSPI0ピン設定に失敗 | GP2=SCK、GP3=SDI、GP4=SDOの設定を確認 |
+| `CAN init failed: 0x40000000` | GP21のクロック出力が遷移していない | `clock_gpio_init()`設定とGP21の競合を確認 |
+
+ループバック診断でbit 29が立っている場合、bit 8～15にはMCP2518FDの`CiCON+2`をSPIで直接読み取った値が入ります。
+
 | `CAN init failed` | SPIピンまたは初期化順序が違う | GP2～GP5と`SPI.begin()`前のピン設定を確認 |
 | `TX FIFO full`が続く | ACKを返す相手がいない | 相手ノード、CANH/CANL、GND、500 kbps設定を確認 |
 | ExternalLoopBackが通らない | TXCAN/RXCANまたはD/R配線が違う | IC 1番/4番ピンまで導通確認 |
 | 自分のIDだけ受信する | ExternalLoopBackの消し忘れ | `mRequestedMode`を削除してNormalへ戻す |
-| Node Aが2台になる | GP15の設定ミス | Node BのGP15をGNDへ接続 |
+| Node Aが2台になる | 同じ`nodeA`環境を複数台へ書き込んだ | 全台を`unified`へ統一するか、対応する固定環境を書き込む |
+| `idCollision=1`になる | 固有IDの10 bit hashが別Picoと一致した | 衝突した1台を`nodeA`/`nodeB`/`nodeC`の未使用IDへ固定する |
 | 受信が不安定・データ化け | 終端、GND、RSピン、長い配線 | 電源OFFで抵抗測定、RSをGND直結 |
 | `No new RPxxxx device found yet` | COMポート競合または自動検出失敗 | モニタを閉じ、`upload_port`を削除。必要ならBOOTSEL起動 |
 | SYNC offsetが大きく揺れる | バス混雑または受信処理の滞留 | バス負荷を下げ、CAN処理をCore 0の高優先度タスクへ集約 |
