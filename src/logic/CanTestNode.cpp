@@ -30,23 +30,24 @@ bool isExpectedFrameType(const CanFrame& frame) {
 }
 
 /**
- * @brief CAN IDがA/B/Cのいずれかの他ノードデータIDか判定。
- * @details 処理の流れ: 既知ノードID確認 --> 自ノードID除外。
- * @param[in] state 自ノードIDを保持する状態。
+ * @brief CAN IDが固定ノードまたは統一ファームのデータID範囲か判定。
+ * @details 処理の流れ: A/B/C固定ID確認 --> 統一ファームID範囲確認。
  * @param[in] id 判定するstandard CAN ID。
- * @return 既知の他ノードIDならtrue。
+ * @return ノードデータ用として予約したIDならtrue。
  * @par 正常系
- * A/B/Cのうち自ノード以外のデータIDを受理する。
+ * 従来のA/B/C固定IDと0x200〜0x5FFの自動生成IDを受理する。
  * @par 異常系
- * 未知IDおよび自己送信IDはfalseを返す。
+ * SYNC、RTT、診断用を含む予約範囲外IDはfalseを返す。
  */
-bool isPeerNodeDataId(const NodeState& state, uint32_t id) {
-    // まずA/B/Cへ割り当てた既知のデータIDか確認。
-    const bool isKnownNode = id == kNodeACanId
-                          || id == kNodeBCanId
-                          || id == kNodeCCanId;
-    // 自ノードのloopback受信を除外し、他ノードだけを返す。
-    return isKnownNode && id != state.config.nodeId;
+bool isNodeDataId(uint32_t id) {
+    // 従来のA/B/C固定IDは統一ファーム範囲内だが、仕様を明示して受理する。
+    if (id == kNodeACanId || id == kNodeBCanId || id == kNodeCCanId) {
+        return true;
+    }
+
+    // Pico固有IDから生成する連続1024 IDの範囲に含まれるか確認する。
+    return id >= kUnifiedNodeCanIdBase
+        && id <= kUnifiedNodeCanIdBase + kUnifiedNodeCanIdMask;
 }
 
 /**
@@ -116,8 +117,8 @@ RxEvent can_test_node_on_frame(NodeState* state, const CanFrame& frame) {
         return RxEvent::Sync;
     }
 
-    // A/B/C以外のIDと自分自身のデータIDを、データ検証前に除外。
-    if (!isPeerNodeDataId(*state, frame.id)) return RxEvent::Ignored;
+    // 固定ノードと統一ファームのデータID範囲外を、データ検証前に除外。
+    if (!isNodeDataId(frame.id)) return RxEvent::Ignored;
 
     // ビルドモード別のデータ種別と期待ペイロード長を検証。
     constexpr uint8_t expectedDataLength =
@@ -130,6 +131,27 @@ RxEvent can_test_node_on_frame(NodeState* state, const CanFrame& frame) {
             || frame.len != expectedDataLength) {
         ++state->invalidRxCount;
         return RxEvent::Invalid;
+    }
+
+    // 送信元のPico固有IDを読み出し、同一CAN IDが自己loopbackかhash衝突か分類。
+    uint64_t peerUniqueId = 0;
+    std::memcpy(&peerUniqueId,
+                frame.data + kNodeUniqueIdPayloadOffset,
+                sizeof(peerUniqueId));
+    if (frame.id == state->config.nodeId) {
+        if (state->config.uniqueId != 0 && peerUniqueId != 0
+                && peerUniqueId != state->config.uniqueId) {
+            ++state->invalidRxCount;
+            state->nodeIdCollision = true;
+            return RxEvent::Invalid;
+        }
+        return RxEvent::Ignored;
+    }
+
+    // 統一ファーム同士では、観測した最小Pico固有IDだけを時刻マスターとして残す。
+    if (state->config.uniqueId != 0 && peerUniqueId != 0
+            && peerUniqueId < state->config.uniqueId) {
+        state->config.timeMaster = false;
     }
 
     // 最新の有効なデータID、カウンター、受付時刻、鮮度をNodeStateへ保存。
@@ -179,6 +201,10 @@ size_t can_test_node_collect_tx(NodeState* state, CanFrame* framesToSend,
             state->config.nodeId, kCanFdMaxPayloadLength);
         std::memcpy(framesToSend[frameCount].data, &state->txCount,
                     sizeof(state->txCount));
+        std::memcpy(framesToSend[frameCount].data
+                        + kNodeUniqueIdPayloadOffset,
+                    &state->config.uniqueId,
+                    sizeof(state->config.uniqueId));
         ++frameCount;
     }
 

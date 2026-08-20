@@ -1,19 +1,19 @@
 # Raspberry Pi Pico + MCP2518FD CAN FD通信テスト
 
-Raspberry Pi Pico（Earle Philhowerコア）とMCP2518FDを最大3組使い、FreeRTOS上でCAN FD通信、簡易時刻同期、64 byte要求/応答のRTTを確認するPlatformIOプロジェクトです。Node A/B/Cの役割は書き込むPlatformIO環境で固定し、役割未指定の独自ビルドだけGP15を参照します。
+Raspberry Pi Pico（Earle Philhowerコア）とMCP2518FDを最大3組使い、FreeRTOS上でCAN FD通信、簡易時刻同期、64 byte要求/応答のRTTを確認するPlatformIOプロジェクトです。通常FDでは全Picoへ同じ`unified`ファームを書き込み、Pico固有IDからCAN IDと時刻マスターを自動決定できます。
 
 ## クイックスタート
 
 1. 下記「配線構成」のとおり2～3ノードを組み、CANH、CANL、GNDを接続する。
 2. バス両端の2ノードだけに120 Ω終端を置き、中間ノードの終端を外す。
 3. 電源OFFでCANH-CANL間が約60 Ωであることを確認する。
-4. Picoを1台ずつUSB接続し、それぞれの役割に対応するファームウェアを書き込む。
+4. Picoを1台ずつUSB接続して、全台へ同じ統一ファームを書き込む。
 
    ```powershell
-   pio run -e nodeA -t upload
-   pio run -e nodeB -t upload
-   pio run -e nodeC -t upload
+   pio run -e unified -t upload
    ```
+
+   3台とも同じコマンドと同じUF2を使用します。追加の役割ストラップや書込み時のA/B/C指定は不要です。従来の`nodeA`/`nodeB`/`nodeC`環境は、役割を固定する診断用途として残しています。
 
 5. `pio device list`で各ノードのCOMポートを調べ、全ノードを起動してシリアルモニタを開く。
 
@@ -66,11 +66,14 @@ SN65HVD230はCAN FD専用品ではありませんが、BRSなしの500 kbpsで�
 
 ### ノードとCAN ID
 
-| PlatformIO環境 | GP15フォールバック | ノード | データID | 役割 |
-|---|---|---|---:|---|
-| `nodeA`系 | OPEN / HIGH | Node A | `0x201` | 時刻マスタ |
-| `nodeB`系 | GND / LOW | Node B | `0x202` | 時刻フォロワ |
-| `nodeC`系 | 使用しない | Node C | `0x203` | 時刻フォロワ |
+| ファーム | データID | 識別情報 | 時刻同期役割 |
+|---|---:|---|---|
+| `unified` | `0x200`〜`0x5FF` | Pico 64 bit固有IDのFNV-1a hash下位10 bit | 起動時は全台候補、peer受信後は最小固有IDの1台だけがマスター |
+| `nodeA`系 | `0x201` | ビルド時固定 | 時刻マスター |
+| `nodeB`系 | `0x202` | ビルド時固定 | 時刻フォロワ |
+| `nodeC`系 | `0x203` | ビルド時固定 | 時刻フォロワ |
+
+`unified`は64 byteデータpayloadのbyte 8〜15へPico固有IDを格納します。10 bit hashが別Picoと衝突した場合は`idCollision=1`と`Invalid`を記録するため、別の固定環境へ切り替えて回避できます。全台が起動直後にSYNC候補となるため一時的に複数のSYNCが出ますが、最初のpeerデータ交換後は固有IDが最小の1台へ集約されます。
 
 各ノードは500 msごとに64バイトのCAN FD試験フレームを送信します。先頭4バイトは送信成功回数`uint32_t`、残りは未使用です。`NodeState`は最後に受信した他ノード1台分だけを保持するため、通常3ノード表示ではB/C別の履歴を同時保持しません。
 
@@ -127,6 +130,7 @@ ACAN2517FDは`DataBitRateFactor::x1`を正しく扱える2.1.16以降を使用�
 
 | PlatformIO環境 | 対象 | 備考 |
 |---|---|---|
+| `unified` | Raspberry Pi Pico | 固有IDでCAN IDと時刻マスターを自動決定する通常FD統一ファーム |
 | `nodeA` | Raspberry Pi Pico | `monitor_port = COM11` |
 | `nodeB` | Raspberry Pi Pico | `monitor_port = COM12` |
 | `nodeC` | Raspberry Pi Pico | Node C通常FD、1 msポーリング受信 |
@@ -140,7 +144,7 @@ ACAN2517FDは`DataBitRateFactor::x1`を正しく扱える2.1.16以降を使用�
 | `loopback` / `external-loopback` | Raspberry Pi Pico | MCP内部/外部loopback診断 |
 | `native` | PC | fake bus/clockを使うノードロジックとE2EのUnityテスト |
 
-`nodeA`と`nodeB`では、それぞれNode A/Node Bの役割がビルド時に固定されます。GP15ストラップは、役割を指定しない独自ビルドのフォールバックとして使用します。
+通常の3ノード試験では同じ`unified`を全Picoへ書き込みます。`nodeA`/`nodeB`/`nodeC`系は役割をビルド時に固定する切り分けや専用診断で使用します。
 
 ## ソフトウェア構成
 
@@ -155,7 +159,7 @@ src/clock/Clock.h                64ビット単調増加時刻の関数宣言
 src/clock/Clock_rp2040.cpp      time_us_64()を使う実機時計
 src/clock/Clock_fake.cpp        nativeテストから手動で進める仮想時計
 src/logic/                       NodeState、周期送信、受信処理、簡易時刻同期
-src/hw/                          GP15設定とシリアル出力
+src/hw/                          Pico固有ID取得、CAN ID生成、シリアル出力
 test/test_node_logic/            HWを使わないNodeStateのnativeテスト
 ```
 
@@ -181,7 +185,7 @@ flowchart TB
     subgraph ADAPTERS["実機アダプター層"]
         CAN_MCP["CanBus_mcp2518.cpp<br/>MCP2518FD / SPI / ISR"]
         CLOCK_RP["Clock_rp2040.cpp<br/>time_us_64"]
-        BOARD["BoardHw.cpp<br/>GP15 / Serial"]
+        BOARD["BoardHw.cpp<br/>Pico unique ID / Serial"]
     end
 
     subgraph FAKES["nativeアダプター層"]
@@ -308,7 +312,9 @@ CLKO/SOF、INT0、INT1は未接続です。
 - CANH同士、CANL同士、GND同士を接続する。
 - バス両端だけに120 Ω終端を入れる。2ノード構成では各ノードに1個ずつ。
 - 3ノード以上では中間ノードの終端を外す。
-- `nodeA`/`nodeB`/`nodeC`環境では役割をビルド時固定する。GP15は役割未指定ビルドのフォールバックだけで使う。
+- 通常運用は全Picoへ同じ`unified`を書き込み、役割選択用の追加配線は行わない。
+- `unified`のCAN IDと時刻マスターはPico固有IDから自動決定され、起動ログへIDとUIDを表示する。
+- `nodeA`/`nodeB`/`nodeC`環境では役割をビルド時固定するため、ストラップ状態を役割選択へ使用しない。
 
 ## 注意点
 
@@ -396,7 +402,8 @@ ExternalLoopBackのままでは自分のIDを受信します。通常動作で�
 | `TX FIFO full`が続く | ACKを返す相手がいない | 相手ノード、CANH/CANL、GND、500 kbps設定を確認 |
 | ExternalLoopBackが通らない | TXCAN/RXCANまたはD/R配線が違う | IC 1番/4番ピンまで導通確認 |
 | 自分のIDだけ受信する | ExternalLoopBackの消し忘れ | `mRequestedMode`を削除してNormalへ戻す |
-| Node Aが2台になる | 同じ`nodeA`環境を複数台へ書き込んだ | 各Picoへ対応する`nodeA`/`nodeB`/`nodeC`環境を書き込む |
+| Node Aが2台になる | 同じ`nodeA`環境を複数台へ書き込んだ | 全台を`unified`へ統一するか、対応する固定環境を書き込む |
+| `idCollision=1`になる | 固有IDの10 bit hashが別Picoと一致した | 衝突した1台を`nodeA`/`nodeB`/`nodeC`の未使用IDへ固定する |
 | 受信が不安定・データ化け | 終端、GND、RSピン、長い配線 | 電源OFFで抵抗測定、RSをGND直結 |
 | `No new RPxxxx device found yet` | COMポート競合または自動検出失敗 | モニタを閉じ、`upload_port`を削除。必要ならBOOTSEL起動 |
 | SYNC offsetが大きく揺れる | バス混雑または受信処理の滞留 | バス負荷を下げ、CAN処理をCore 0の高優先度タスクへ集約 |

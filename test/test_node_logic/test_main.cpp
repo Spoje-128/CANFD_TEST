@@ -138,9 +138,9 @@ void test_unknown_and_wrong_type_frames_are_not_accepted() {
     NodeState state;
     can_test_node_init(&state, {kNodeBCanId, false, 'B'}, 0);
 
-    // A/B/Cに属さない0x300を注入し、Ignoredで状態が変化しないことを確認。
+    // 統一ファーム予約範囲にも属さない0x700を注入し、Ignoredを確認。
     CanFrame unknown;
-    unknown.id = 0x300;
+    unknown.id = 0x700;
     unknown.len = kCanFdMaxPayloadLength;
     TEST_ASSERT_EQUAL(static_cast<int>(RxEvent::Ignored),
                       static_cast<int>(can_test_node_on_frame(&state,
@@ -202,6 +202,53 @@ void test_three_node_peer_ids_are_accepted() {
     TEST_ASSERT_EQUAL_UINT32(kNodeCCanId, state.lastRxId);
     TEST_ASSERT_EQUAL_UINT32(30, state.lastRxPayload);
     TEST_ASSERT_EQUAL_UINT64(200, state.lastDataRxUs);
+}
+
+/**
+ * @brief 統一ファームが固有IDを送信し、最小固有IDへマスターを集約することを検証。
+ * @details 処理の流れ: 統一ノード初期化 --> 自ノードフレーム生成
+ *          --> payload固有ID検証 --> 小さい固有IDのpeer受信
+ *          --> マスター降格確認 --> 同一CAN ID衝突注入 --> 診断確認。
+ * @return なし。失敗時はUnityが記録する。
+ * @par 正常系
+ * 同じbinary由来のpeerを動的IDで受理し、固有ID最小の1台だけをマスター候補へ残す。
+ * @par 異常系
+ * 自ノードと同じCAN IDから別固有IDを受信した場合、Invalidと衝突診断を記録する。
+ */
+void test_unified_nodes_elect_master_and_detect_id_collision() {
+    // 動的CAN IDと固有IDを持ち、起動直後はマスター候補の統一ノードを初期化。
+    constexpr uint64_t ownUniqueId = 0x2222;
+    NodeState state;
+    can_test_node_init(&state, {0x345, true, 'U', ownUniqueId}, 0);
+
+    // 自ノードの初回データを生成し、payload byte 8〜15へ固有IDが入ることを確認。
+    CanFrame outgoing[2];
+    TEST_ASSERT_EQUAL_size_t(1,
+        can_test_node_collect_tx(&state, outgoing, 2, 0));
+    uint64_t encodedUniqueId = 0;
+    std::memcpy(&encodedUniqueId,
+                outgoing[0].data + kNodeUniqueIdPayloadOffset,
+                sizeof(encodedUniqueId));
+    TEST_ASSERT_EQUAL_UINT64(ownUniqueId, encodedUniqueId);
+
+    // より小さい固有IDのpeerデータを受理し、自ノードがフォロワーへ降格することを確認。
+    CanFrame peer;
+    peer.id = 0x444;
+    peer.len = kCanFdMaxPayloadLength;
+    peer.rxTimestampUs = 100;
+    constexpr uint64_t lowerUniqueId = 0x1111;
+    std::memcpy(peer.data + kNodeUniqueIdPayloadOffset,
+                &lowerUniqueId, sizeof(lowerUniqueId));
+    TEST_ASSERT_EQUAL(static_cast<int>(RxEvent::Data),
+                      static_cast<int>(can_test_node_on_frame(&state, peer)));
+    TEST_ASSERT_FALSE(state.config.timeMaster);
+
+    // 自ノードと同じCAN IDへ別固有IDを載せ、hash衝突として拒否することを確認。
+    peer.id = state.config.nodeId;
+    TEST_ASSERT_EQUAL(static_cast<int>(RxEvent::Invalid),
+                      static_cast<int>(can_test_node_on_frame(&state, peer)));
+    TEST_ASSERT_TRUE(state.nodeIdCollision);
+    TEST_ASSERT_EQUAL_UINT32(1, state.invalidRxCount);
 }
 
 /**
@@ -365,6 +412,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_short_frame_is_rejected);
     RUN_TEST(test_unknown_and_wrong_type_frames_are_not_accepted);
     RUN_TEST(test_three_node_peer_ids_are_accepted);
+    RUN_TEST(test_unified_nodes_elect_master_and_detect_id_collision);
     RUN_TEST(test_data_and_sync_expire_from_last_success);
     RUN_TEST(test_fake_bus_end_to_end);
     RUN_TEST(test_fake_bus_reports_minimum_diagnostics);

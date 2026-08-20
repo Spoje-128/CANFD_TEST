@@ -7,12 +7,14 @@
 /**
  * @brief 基板固有のI/Oを初期化し、ノードの役割を選択。
  * @details 処理の流れ: シリアル開始 --> LED初期化 --> GP15入力設定
- *          --> ビルド設定またはストラップで役割決定 --> NodeConfig返却。
- * @return ストラップ状態から決定したノード設定。
+ *          --> 統一/固定/ストラップ設定の分類 --> Pico固有IDまたは役割決定
+ *          --> NodeConfig返却。
+ * @return Pico固有IDまたはビルド設定から決定したノード設定。
  * @par 正常系
- * nodeA/nodeB/nodeC環境では役割をビルド時固定し、未指定時だけGP15を読む。
+ * unified環境ではPico固有IDからCAN IDを自動生成し、全Picoで同一binaryを使用する。
+ * nodeA/nodeB/nodeC環境では従来どおり役割をビルド時固定する。
  * @par 異常系
- * ストラップの断線は内部pull-upによりNode Aとして扱われ、電気的異常の自動検出は行わない。
+ * 固有IDを10 bitへ縮約したCAN IDの衝突は初期化時に判定できず、受信処理で検出する。
  */
 NodeConfig board_hw_init();
 
