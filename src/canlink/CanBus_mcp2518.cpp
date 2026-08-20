@@ -6,7 +6,6 @@
 #include <cstring>
 #include <hardware/clocks.h>
 #include <hardware/gpio.h>
-#include <hardware/pwm.h>
 #include <hardware/sync.h>
 
 #include "clock/Clock.h"
@@ -23,9 +22,9 @@ constexpr byte kPinMiso = 4;
 #endif
 constexpr byte kPinCs = 5;
 constexpr byte kPinInt = 6;
-constexpr byte kPinClock = 7;
-// MCP2518FDをPLLなしで動かすため、OSC1へ実測確認済みの4 MHzを供給する。
-constexpr uint32_t kMcpClockHz = 4'000'000;
+constexpr byte kPinClock = 21;
+// Picoの12 MHz XOSCを3分周し、MCP2518FDのOSC1へ4 MHzを供給する。
+constexpr float kMcpClockDivider = 3.0f;
 // 以下はMCP2518FDデータシート記載の診断対象レジスタのbyte address。
 constexpr uint16_t kRegisterControllerStatus = 0x002;
 constexpr uint16_t kRegisterInterrupt = 0x01C;
@@ -53,14 +52,14 @@ uint32_t gBusOffCount = 0;
 uint32_t gTxDropCount = 0;
 
 /**
- * @brief GP7のMCP入力クロックに十分な論理遷移があるか簡易確認。
+ * @brief GP21のMCP入力クロックに十分な論理遷移があるか簡易確認。
  * @details 処理の流れ: 初期レベル取得 --> 500 us間の遷移回数計測
  *          --> 最低遷移回数判定。
  * @return 500 us内に10回以上の遷移を観測した場合はtrue。
  * @par 正常系
- * 4 MHz PWMが動作していれば、ソフトウェアループで観測できた遷移からtrueを返す。
+ * 12 MHz XOSCを3分周した4 MHz GPOUTが動作していれば、観測した遷移からtrueを返す。
  * @par 異常系
- * GP7が固定レベル、未設定、または観測回数不足ならfalseを返す。
+ * GP21が固定レベル、未設定、または観測回数不足ならfalseを返す。
  */
 bool clockOutputIsActive() {
     // 遷移検出の基準となる現在のGPIOレベルを取得。
@@ -209,22 +208,13 @@ uint32_t canbus_init() {
     digitalWrite(kPinCs, HIGH);
     pinMode(kPinCs, OUTPUT);
 
-    // PWMからMCPクロックを開始し、発振入力が安定するまで待機。
-    // GP7のPWMを50%デューティで駆動し、MCPへ4 MHzを供給する。
-    // wrap=1ではPWM周期が2カウントなので、PWMカウンタを8 MHzにする。
-    const uint clockSlice = pwm_gpio_to_slice_num(kPinClock);
-    const uint clockChannel = pwm_gpio_to_channel(kPinClock);
-    const float clockDivider =
-        static_cast<float>(clock_get_hz(clk_sys)) /
-        static_cast<float>(kMcpClockHz * 2U);
-    pwm_set_enabled(clockSlice, false);
-    gpio_set_function(kPinClock, GPIO_FUNC_PWM);
-    pwm_set_clkdiv(clockSlice, clockDivider);
-    pwm_set_wrap(clockSlice, 1);
-    pwm_set_chan_level(clockSlice, clockChannel, 1);
-    pwm_set_counter(clockSlice, 0);
-    pwm_set_enabled(clockSlice, true);
-    delay(20);
+    // Picoの12 MHz XOSCを3分周し、GPOUT0対応のGP21から4 MHzを供給する。
+    clock_gpio_init(kPinClock,
+                    CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_XOSC_CLKSRC,
+                    kMcpClockDivider);
+
+    // MCP2518FDが外部クロックを認識できるまで5 ms待機する。
+    delay(5);
 #ifdef CANFD_LOOPBACK_TEST
     if (!clockOutputIsActive()) {
         return kCanBusErrorClockOutputInactive;
@@ -251,7 +241,8 @@ uint32_t canbus_init() {
 #else
         500UL * 1000;
 #endif
-    ACAN2517FDSettings settings(ACAN2517FDSettings::OSC_4MHz,
+    // 4 MHz入力をMCP2518FD内部PLLで10逓倍し、40 MHzでビットタイミングを生成する。
+    ACAN2517FDSettings settings(ACAN2517FDSettings::OSC_4MHz10xPLL,
                                 arbitrationBitRate,
                                 DataBitRateFactor::x1);
     settings.mDriverTransmitFIFOSize = 4;

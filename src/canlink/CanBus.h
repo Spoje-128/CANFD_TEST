@@ -79,12 +79,13 @@ inline bool can_frame_is_valid_for_send(const CanFrame& frame) {
 
 /**
  * @brief MCP2518FDを使用するCAN FDバスを初期化。
- * @details 処理の流れ: 診断状態初期化 --> nCS非選択化 --> 4 MHzクロック開始
+ * @details 処理の流れ: 診断状態初期化 --> nCS非選択化 --> XOSC由来4 MHzクロック開始
  *          --> SPI設定 --> MCP2518FD設定 --> ISRまたはポーリング設定
  *          --> 初期化結果診断。
  * @return 成功時は0、異常時はACAN2517FDと基板診断を合成したビットマスク。
  * @par 正常系
- * MCP2518FDをNormal、loopback、または診断用Classic CANモードで起動する。
+ * MCP2518FDの内部PLLで4 MHz入力を40 MHzへ逓倍し、Normal、loopback、
+ * または診断用Classic CANモードで起動する。
  * @par 異常系
  * SPIピン設定、クロック出力、MCP初期化の失敗を個別の診断ビットで返す。
  */

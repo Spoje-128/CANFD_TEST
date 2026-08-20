@@ -53,8 +53,8 @@ Node Aに`RX id=0x202`または`0x203`、Node B/Cに他ノードIDと`SYNC offse
 | OS | FreeRTOS SMP（Arduino-Pico同梱版） |
 | CANタスク | Core 0固定、通常10 ms周期、RTT試験1 ms周期、stack depth 1024 |
 | CANコントローラ | MCP2518FD |
-| MCP入力クロック | Pico GP7 PWM出力 = 4 MHz |
-| MCPシステムクロック | 4 MHz（内蔵PLL不使用） |
+| MCP入力クロック | Pico GP21 GPOUT（12 MHz XOSCを3分周）= 4 MHz |
+| MCPシステムクロック | 40 MHz（4 MHz入力を内蔵PLLで10逓倍） |
 | CANモード | Normal CAN FD |
 | Arbitration/Data bitrate | 500 kbps / 500 kbps |
 | Bit Rate Switching | なし（`DataBitRateFactor::x1`） |
@@ -250,7 +250,7 @@ flowchart LR
 | Earle Philhower Arduino-Pico | RP2040 Arduinoコア、FreeRTOS、SPI、Pico SDK連携 | PlatformIOの`framework = arduino` |
 | FreeRTOS | Core 0固定CANタスクと10 ms周期実行 | Arduino-Pico同梱。`FreeRTOS.h`の使用で有効化 |
 | ACAN2517FD 2.1.16 | MCP2518FD初期化、送受信FIFO、割り込み処理 | `platformio.ini`の`lib_deps` |
-| Pico SDK | 4 MHz PWM、割り込み保護、64ビット時刻 | Arduino-Pico経由 |
+| Pico SDK | 4 MHz GPOUT、割り込み保護、64ビット時刻 | Arduino-Pico経由 |
 | Unity | `CanTestNode`のnativeテスト | PlatformIOの`test_framework = unity` |
 
 ビルドとテストは次のコマンドで確認できます。
@@ -269,7 +269,7 @@ Pico                 MCP2518FD              SN65HVD230
  GP4  MISO <-------- SDO
  GP5       --------> nCS
  GP6       <-------- INT
- GP7 4MHz ---------> OSC1
+ GP21 4MHz --------> OSC1
                       TXCAN --------------> D / TXD
                       RXCAN <-------------- R / RXD
  3V3/GND ----------- VDD/VSS               VCC/GND
@@ -288,7 +288,7 @@ Pico                 MCP2518FD              SN65HVD230
 | GP4 | ← | SDO | SPI0 MISO |
 | GP5 | → | nCS | GPIOによるCS |
 | GP6 | ← | INT | 現在の設定ではpush-pull出力 |
-| GP7 | → | OSC1 | 4 MHz、OSC2は未接続 |
+| GP21 | → | OSC1 | 12 MHz XOSCを3分周した4 MHz、OSC2は未接続 |
 | 3V3 | — | VDD | 100 nF + 1 µFでデカップリング |
 | GND | — | VSS | 共通GND |
 
@@ -317,12 +317,13 @@ CLKO/SOF、INT0、INT1は未接続です。
 次の順序を変えないでください。
 
 ```text
-4 MHzクロック開始 → 20 ms待機 → SPIピン設定 → SPI.begin() → can.begin()
+4 MHzクロック開始 → 5 ms待機 → SPIピン設定 → SPI.begin() → can.begin()
 ```
 
-- MCP2518FDはクロックがないとレジスタ読み書き検証に失敗するため、GP7のPWMを`can.begin()`より先に開始する。
+- MCP2518FDはクロックがないとレジスタ読み書き検証に失敗するため、GP21のGPOUTを`can.begin()`より先に開始する。
 - `SPI.setSCK/setTX/setRX`は`SPI.begin()`より先に実行する。
-- GP7はPWM（50%デューティ）で4 MHzを出力する。PWMスライスを再設定しないこと。
+- GP21は`clock_gpio_init()`で12 MHz XOSCを3分周し、4 MHzを出力する。GP21はGPOUT0用途として使用するため、他の機能と競合させないこと。
+- MCP2518FDは内部PLLを有効にし、4 MHz入力を10逓倍した40 MHzでビットタイミングを生成する。
 - ライブラリはISR内でSPI通信するため、SPI0を他デバイスと共有しない。
 
 ### WCMCU-230
@@ -385,9 +386,9 @@ ExternalLoopBackのままでは自分のIDを受信します。通常動作で�
 
 | 症状 | 主な原因 | 確認 |
 |---|---|---|
-| `CAN init failed: 0x1` | MCP2518FDが設定モードへ移行しない | GP7/OSC1の4 MHz、電源、nCS、SPI配線を確認 |
+| `CAN init failed: 0x1` | MCP2518FDが設定モードへ移行しない | GP21/OSC1の4 MHz、電源、nCS、SPI配線を確認 |
 | `CAN init failed: 0x80000000` | RP2040のSPI0ピン設定に失敗 | GP2=SCK、GP3=SDI、GP4=SDOの設定を確認 |
-| `CAN init failed: 0x40000000` | GP7のクロック出力が遷移していない | PWM設定とGP7の競合を確認 |
+| `CAN init failed: 0x40000000` | GP21のクロック出力が遷移していない | `clock_gpio_init()`設定とGP21の競合を確認 |
 
 ループバック診断でbit 29が立っている場合、bit 8～15にはMCP2518FDの`CiCON+2`をSPIで直接読み取った値が入ります。
 
